@@ -7,52 +7,80 @@ on:
   pull_request:
     branches: [main]
 
+# Read-only by default. Only the publish job, which never runs on pull
+# requests, gets packages: write.
 permissions:
   contents: read
-  packages: write
 
 jobs:
-  build:
+  test:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: cargo test --locked
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      # Pull requests: check that the image builds. Nothing is pushed.
+      - if: github.event_name == 'pull_request'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - if: github.event_name == 'pull_request'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          platforms: linux/amd64
+          push: false
+
+  publish:
+    # Pushes to main and v* tags only, and only after the tests pass.
+    if: github.event_name != 'pull_request'
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
     env:
       # Docker Hub is used only once these secrets exist.
       HUB_NAME: ${{ secrets.DOCKERHUB_NAME }}
       HUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     steps:
-      - uses: actions/checkout@v7
-      - run: cargo test --locked
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - uses: docker/setup-buildx-action@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - id: meta
         run: |
           repo=$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')
           sha="sha-${GITHUB_SHA::7}"
-          tags="ghcr.io/${repo}:latest"$'\n'"ghcr.io/${repo}:${sha}"
+          # latest moves only on main. A version tag adds its own name, not latest.
+          tags="ghcr.io/${repo}:${sha}"
+          if [[ "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            tags+=$'\n'"ghcr.io/${repo}:latest"
+          fi
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             tags+=$'\n'"ghcr.io/${repo}:${GITHUB_REF_NAME}"
           fi
           if [[ -n "${HUB_NAME}" && -n "${HUB_TOKEN}" ]]; then
-            tags+=$'\n'"${HUB_NAME}/photo-mover:latest"$'\n'"${HUB_NAME}/photo-mover:${sha}"
+            tags+=$'\n'"${HUB_NAME}/photo-mover:${sha}"
+            if [[ "${GITHUB_REF}" == "refs/heads/main" ]]; then
+              tags+=$'\n'"${HUB_NAME}/photo-mover:latest"
+            fi
             if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
               tags+=$'\n'"${HUB_NAME}/photo-mover:${GITHUB_REF_NAME}"
             fi
           fi
           { echo "tags<<EOF"; echo "${tags}"; echo "EOF"; } >> "${GITHUB_OUTPUT}"
-      - uses: docker/login-action@v4
-        if: github.event_name != 'pull_request'
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/login-action@v4
-        if: github.event_name != 'pull_request' && env.HUB_NAME != '' && env.HUB_TOKEN != ''
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        if: env.HUB_NAME != '' && env.HUB_TOKEN != ''
         with:
           username: ${{ env.HUB_NAME }}
           password: ${{ env.HUB_TOKEN }}
-      - uses: docker/build-push-action@v7
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           platforms: linux/amd64
-          push: ${{ github.event_name != 'pull_request' }}
+          push: true
           tags: ${{ steps.meta.outputs.tags }}

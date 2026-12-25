@@ -2,7 +2,7 @@
 
 Watches an inbox folder and moves each photo into a library by capture date, then uploads photos to Google Photos. Videos go to their own library (`VIDEO_LIBRARY`) with the same layout.
 
-- Library path: `<year>/<month>/<filename>`. The date is EXIF `DateTimeOriginal`, else the file's modification time.
+- Library path: `<year>/<month>/<filename>`. The date is EXIF `DateTimeOriginal`, else the file's modification time. The modification time uses the `TZ` zone, so a photo without EXIF taken at 23:30 local time is filed under that local day.
 - Moved: `jpg jpeg png heic`, `cr2 cr3 nef arw dng orf rw2 raf`, `mp4 mov m4v avi mkv 3gp`, and `xmp aae` sidecars (next to their photo). Other files stay in the inbox.
 - A move copies, reads the copy back, compares SHA-256, and only then deletes the original. It runs at lowest CPU and disk priority, one file at a time.
 - Same name, same content: the inbox copy is removed. Same name, other content follows the clash setting: `skip` (leave it, default), `overwrite` (old file is kept for rollback), `keep` (`name-1.jpg`).
@@ -23,6 +23,7 @@ Watches an inbox folder and moves each photo into a library by capture date, the
 | `PORT` | `8768` | Port of the control page |
 | `LOG_DIR` | `/data` | Log, transactions, replaced files, Google token |
 | `LOG_DAYS` | `60` | Days a log line, transaction or replaced file is kept. Rollback works this long |
+| `TZ` | `UTC` | Time zone for log times and the daily log trim. Set it to your NAS zone, for example `Europe/Copenhagen` |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | empty | OAuth client. Empty: no uploads |
 
 ## Calls

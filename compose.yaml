@@ -3,6 +3,7 @@ services:
     image: ghcr.io/ntmb-fb/photo-mover:latest
     restart: unless-stopped
     init: true
+    stop_grace_period: 60s
     read_only: true
     cap_drop:
       - ALL
@@ -11,9 +12,12 @@ services:
     # uid:gid that owns the shares (the PUID/PGID of your other containers).
     user: "1030:100"
     environment:
+      # Set this to the time zone of the NAS. Without it, the log stays in UTC.
+      TZ: Europe/Copenhagen
       VIDEO_LIBRARY: /videos
       GOOGLE_CLIENT_ID: ""
       GOOGLE_CLIENT_SECRET: ""
+    # The control page has no password. Do not expose port 8768 to the internet.
     ports:
       - "8768:8768"
     volumes:
