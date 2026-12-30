@@ -1,0 +1,133 @@
+name: Clean up Actions storage
+
+# After each publish, deletes old workflow artifacts and build caches so
+# the account stays under its Actions storage limit. GitHub Releases, tags
+# and container images are NOT touched.
+#
+# Keeps:
+# - artifacts from the publish run itself, newer runs and unfinished runs
+# - artifacts of the newest successful run of each workflow
+# - artifacts and caches of open pull requests
+# - the newest cache for each cache key prefix on the default branch
+#
+# Can also be run by hand (Actions > Clean up Actions storage > Run workflow).
+
+on:
+  workflow_run:
+    workflows: ["build"]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: cleanup-actions-storage
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event != 'pull_request')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          # Jobs that publish. Without one of them succeeding, nothing is
+          # deleted. An empty list means every successful run counts.
+          PUBLISH_JOBS: '["publish"]'
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const actions = github.rest.actions;
+            const mb = (b) => (b / 1024 / 1024).toFixed(1) + " MB";
+            // Treat "already gone" (404) as done.
+            const del = async (fn, args) => {
+              try { await fn(args); return true; }
+              catch (e) { if (e.status === 404) return false; throw e; }
+            };
+
+            const trigger = context.payload.workflow_run;
+            const publishJobs = JSON.parse(process.env.PUBLISH_JOBS);
+            if (trigger && publishJobs.length) {
+              const jobs = await github.paginate(actions.listJobsForWorkflowRun, {
+                owner, repo, run_id: trigger.id, per_page: 100,
+              });
+              if (!jobs.some((j) => publishJobs.includes(j.name) && j.conclusion === "success")) {
+                core.info("this run did not publish anything; nothing deleted");
+                return;
+              }
+            }
+            // Run ids only go up, so a lower id means an older run.
+            const cutoff = trigger ? trigger.id : context.runId;
+
+            // Unfinished runs may still need their artifacts and caches.
+            const busyRuns = new Set(), busyRefs = new Set();
+            for (const status of ["in_progress", "queued", "waiting", "pending", "requested"]) {
+              const runs = await github.paginate(actions.listWorkflowRunsForRepo, { owner, repo, status, per_page: 100 });
+              for (const r of runs) {
+                busyRuns.add(r.id);
+                busyRefs.add(`refs/heads/${r.head_branch}`).add(`refs/tags/${r.head_branch}`);
+              }
+            }
+
+            const prs = await github.paginate(github.rest.pulls.list, { owner, repo, state: "open", per_page: 100 });
+            const prBranches = new Set(prs.map((p) => p.head.ref));
+            const prRefs = new Set(prs.flatMap((p) => [`refs/pull/${p.number}/merge`, `refs/heads/${p.head.ref}`]));
+
+            // Newest successful run per workflow.
+            const keepRuns = new Set();
+            const workflows = await github.paginate(actions.listRepoWorkflows, { owner, repo, per_page: 100 });
+            for (const wf of workflows) {
+              const { data } = await actions.listWorkflowRuns({
+                owner, repo, workflow_id: wf.id, status: "success", per_page: 1,
+              });
+              if (data.workflow_runs[0]) keepRuns.add(data.workflow_runs[0].id);
+            }
+
+            const artifacts = await github.paginate(actions.listArtifactsForRepo, { owner, repo, per_page: 100 });
+            let artFreed = 0, artDeleted = 0, artKept = 0;
+            for (const a of artifacts) {
+              if (a.expired) continue;
+              const run = a.workflow_run;
+              if (!run || run.id >= cutoff || busyRuns.has(run.id) || keepRuns.has(run.id) || prBranches.has(run.head_branch)) {
+                artKept++;
+                continue;
+              }
+              if (!(await del(actions.deleteArtifact, { owner, repo, artifact_id: a.id }))) continue;
+              artDeleted++;
+              artFreed += a.size_in_bytes;
+              core.info(`deleted artifact ${a.name} (run ${run.id}, ${run.head_branch}, ${mb(a.size_in_bytes)})`);
+            }
+
+            // Caches made on a tag or a closed branch can't be reused by
+            // the default branch, so they are dead weight.
+            const { data: info } = await github.rest.repos.get({ owner, repo });
+            const defaultRef = `refs/heads/${info.default_branch}`;
+            const caches = await github.paginate(actions.getActionsCacheList, {
+              owner, repo, per_page: 100, sort: "created_at", direction: "desc",
+            });
+            const seen = new Set();
+            let cacheFreed = 0, cacheDeleted = 0, cacheKept = 0;
+            for (const c of caches) {
+              // Most keys end in a hash; group by everything before it.
+              const prefix = c.key.replace(/-[0-9a-f]{8,}$/i, "");
+              const newest = c.ref === defaultRef && !seen.has(prefix);
+              if (newest) seen.add(prefix);
+              if (newest || prRefs.has(c.ref) || (c.ref !== defaultRef && busyRefs.has(c.ref))) {
+                cacheKept++;
+                continue;
+              }
+              if (!(await del(actions.deleteActionsCacheById, { owner, repo, cache_id: c.id }))) continue;
+              cacheDeleted++;
+              cacheFreed += c.size_in_bytes;
+              core.info(`deleted cache ${c.key} (${c.ref}, ${mb(c.size_in_bytes)})`);
+            }
+
+            const summary =
+              `Artifacts: deleted ${artDeleted} (${mb(artFreed)}), kept ${artKept}.\n` +
+              `Caches: deleted ${cacheDeleted} (${mb(cacheFreed)}), kept ${cacheKept}.`;
+            core.info(summary);
+            await core.summary.addHeading("Actions storage cleanup").addCodeBlock(summary).write();
